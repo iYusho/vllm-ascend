@@ -60,6 +60,16 @@ def test_validate_qsa_c8_hisparse_transfer(role, backend, layerwise, allowed):
             validate_qsa_c8_hisparse_transfer(config)
 
 
+@pytest.mark.parametrize(("role", "allowed"), [("kv_both", True), ("kv_consumer", False), ("kv_producer", False)])
+def test_validate_qsa_c8_hisparse_standalone_transfer(role, allowed):
+    config = SimpleNamespace(kv_transfer_config=KVTransferConfig(kv_connector="HiSparseConnector", kv_role=role))
+    if allowed:
+        validate_qsa_c8_hisparse_transfer(config)
+    else:
+        with pytest.raises(NotImplementedError, match="Decode-side Mooncake MemFabric Pull"):
+            validate_qsa_c8_hisparse_transfer(config)
+
+
 def test_a2_int8_c8_format_validation_is_not_rejected(monkeypatch):
     from vllm_ascend.device import hardware_profile
     from vllm_ascend.device.hardware import AscendDeviceType

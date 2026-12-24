@@ -360,14 +360,20 @@ def test_init_qsa_hisparse_c8_uses_bf16_carrier_and_a2_a3_gating(monkeypatch, de
     assert layer._hisparse_triton_decode_indices is expected_triton
 
 
-def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(monkeypatch):
+@pytest.mark.parametrize(
+    ("hisparse_for_capture", "num_decodes", "num_decode_tokens"),
+    [(False, 1, 1), (True, 1, 1), (True, 1, 4)],
+)
+def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(
+    monkeypatch, hisparse_for_capture, num_decodes, num_decode_tokens
+):
     fmt = QSAKVCacheFormat.INT8_C8
     width = qsa_c8_row_width(fmt, 1, 256)
     resident = torch.empty((2, 128, width // 2), dtype=torch.bfloat16)
     symbols = torch.arange(width, dtype=torch.int32).to(torch.uint8)[None, :]
     cache = Mock(all_context_pages_resident=True)
     cache.write_target.return_value = resident, torch.tensor([11]), 1
-    physical = torch.tensor([[0, 1, 2, 3, 11, -1, -1]], dtype=torch.int32)
+    physical = torch.tensor([[0, 1, 2, 3, 11, -1, -1]], dtype=torch.int32).repeat(num_decode_tokens, 1)
     resolve_name = "swap_in" if vllm_version_is("0.35.0") else "resolve_residency"
     getattr(cache, resolve_name).return_value = physical
     group = Mock(logical_topk_indices=torch.empty_like(physical))
@@ -383,21 +389,21 @@ def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(monkeypatch):
         c8_p_scale=torch.ones((1,)),
     )
     metadata = SimpleNamespace(
-        num_actual_tokens=1,
-        num_input_tokens=1,
-        num_decode_tokens=1,
-        num_decodes=1,
-        num_reqs=1,
-        hisparse_for_capture=False,
-        slot_mapping=torch.tensor([11]),
+        num_actual_tokens=num_decode_tokens,
+        num_input_tokens=num_decode_tokens,
+        num_decode_tokens=num_decode_tokens,
+        num_decodes=num_decodes,
+        num_reqs=num_decodes,
+        hisparse_for_capture=hisparse_for_capture,
+        slot_mapping=torch.tensor([11] * num_decode_tokens),
         block_size=128,
-        req_id_per_token=torch.zeros(1, dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+        req_id_per_token=torch.zeros(num_decode_tokens, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, num_decode_tokens], dtype=torch.int32),
     )
-    selected = torch.tensor([[0, 11, -1, -1]], dtype=torch.int32)
+    selected = torch.tensor([[0, 11, -1, -1]], dtype=torch.int32).repeat(num_decode_tokens, 1)
     pack = Mock(return_value=symbols)
     store = Mock()
-    attend = Mock(return_value=torch.zeros(1, dtype=torch.int32))
+    attend = Mock(return_value=torch.zeros(num_decode_tokens, dtype=torch.int32))
 
     def launch_expansion(compact, logical, ratio):
         assert ratio == GBSA_COMPRESS_RATIO
@@ -410,12 +416,12 @@ def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(monkeypatch):
     monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", pack)
     monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", store)
     monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend)
-    query = torch.zeros((1, 1, 256), dtype=torch.bfloat16)
+    query = torch.zeros((num_decode_tokens, 1, 256), dtype=torch.bfloat16)
     output = torch.ones_like(query)
     hisparse.run_qsa_hisparse(layer, metadata, None, selected, query, query, query, output)
     pack.assert_called_once()
-    assert cache.finish_kv_update.call_count == 1
-    assert expand.call_count == 1
+    assert cache.finish_kv_update.call_count == (0 if hisparse_for_capture else 1)
+    assert expand.call_count == (1 if not hisparse_for_capture and num_decode_tokens == num_decodes else 0)
     written_cache, written_slots, written_data = store.call_args.args
     assert written_cache.dtype == torch.uint8
     assert written_cache.data_ptr() == resident.data_ptr()

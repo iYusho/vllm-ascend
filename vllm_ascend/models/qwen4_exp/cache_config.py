@@ -1109,8 +1109,10 @@ def preserve_qsa_pd_indexer_pages(
 
 
 def validate_qsa_c8_hisparse_transfer(vllm_config: VllmConfig) -> None:
-    """C8 QSA can import its Host Source only through the Decode-side Pull adapter."""
+    """C8 QSA supports colocated HiSparseConnector or Decode-side Mooncake MemFabric Pull."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "HiSparseConnector" and transfer.kv_role == "kv_both":
+        return
     if transfer is not None and transfer.kv_connector == "MultiConnector" and transfer.kv_role == "kv_consumer":
         children = transfer.kv_connector_extra_config.get("connectors", ())
         consumer = {child.get("kv_connector"): child for child in children if child.get("kv_role") == "kv_consumer"}

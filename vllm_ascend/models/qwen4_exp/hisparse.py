@@ -310,8 +310,7 @@ def run_qsa_hisparse(
                 decode_output,
                 allow_fused_gather=(
                     kv_format is QSAKVCacheFormat.INT8_C8
-                    and not getattr(metadata, "hisparse_for_capture", False)
-                    and num_decode_tokens == num_tokens == getattr(metadata, "num_decodes", 1)
+                    and num_decode_tokens == num_tokens
                 ),
             )
             decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
