@@ -99,6 +99,7 @@ from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_pool_bytes,
 )
 from vllm_ascend.models.qwen4_exp.cache_config import (
+    get_qsa_hisparse_kv_cache_groups,
     get_qwen4_exp_kv_cache_config,
     get_qwen4_exp_kv_cache_groups,
     get_qwen4_exp_pool_bytes_per_block,
@@ -260,7 +261,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
-                hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
+                hisparse_groups = get_qsa_hisparse_kv_cache_groups(vllm_config, configs)
+                if hisparse_groups is None:
+                    hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
                 hisparse_groups = restore_c8_indexer_pages(hisparse_groups, configs)
                 hisparse_groups = preserve_qsa_pd_indexer_pages(vllm_config, hisparse_groups, configs)
                 if is_qsa_hisparse_enabled(vllm_config):
