@@ -424,16 +424,23 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         qsa_c8_layers = getattr(self, "_qsa_c8_layers", {})
         if qsa and (remote_pcp_size != 1 or remote_tp_size != self.tp_size):
             raise ValueError("QSA HiSparse Pull requires matching P/D TP and P PCP=1")
+        host_layers = {
+            pair: entries
+            for pair, entries in transfer_entries_by_layer.items()
+            if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
+        }
+        if any(local_index in qsa_c8_layers for local_index, _ in host_layers):
+            self._validate_qsa_c8_pull_topology(remote_pcp_size, remote_tp_size, remote_dcp_size)
+            if self.tp_rank != remote_tp_rank:
+                raise ValueError("QSA C8 HiSparse Pull requires the matching producer TP rank")
         spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        host_layers = {}
         ordinary = {}
         for pair, entries in transfer_entries_by_layer.items():
+            if pair in host_layers:
+                continue
             local_index, remote_index = pair
-            group = self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]]
-            if group.host_resident:
-                host_layers[pair] = entries
-            elif _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
+            if _is_compressed_indexer(spec) and self.block_size_scales[local_index][0] > 1:
                 size = remote_metadata.block_lens[remote_index][0]
                 base = self.kv_caches_base_addr[local_index][0]
                 source = _BlockRegion(
@@ -446,10 +453,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                     length_list.append(np.full(len(local_ids), size, dtype=np.uint64))
             else:
                 ordinary[pair] = entries
-        if any(local_index in qsa_c8_layers for local_index, _ in host_layers):
-            self._validate_qsa_c8_pull_topology(remote_pcp_size, remote_tp_size, remote_dcp_size)
-            if self.tp_rank != remote_tp_rank:
-                raise ValueError("QSA C8 HiSparse Pull requires the matching producer TP rank")
         if ordinary:
             super()._append_spec_transfer_addresses(
                 spec_index,
@@ -497,7 +500,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         length_chunks,
         pages_to_reorder,
     ):
-        qsa = getattr(self, "_qsa", False)
+        qsa = getattr(self, "_qsa", False) or isinstance(self, _QSAHiSparsePullThread)
         c8 = getattr(self, "_qsa_c8_layers", {}).get(local_index)
         if c8 is None:
             tokens = spec.block_size
@@ -1293,5 +1296,6 @@ class _HiSparseMooncakePullConnector(MooncakePullConnector):
 
     def _create_worker(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> _HiSparsePDWorker:
         qsa = kv_cache_config.hisparse_host_num_blocks is not None and is_qsa_hisparse_enabled(vllm_config)
-        validate_hisparse_pd_config(vllm_config.kv_transfer_config, kv_cache_config, qsa=qsa)
+        transfer_config = getattr(vllm_config, "kv_transfer_config", None) or self.kv_transfer_config
+        validate_hisparse_pd_config(transfer_config, kv_cache_config, qsa=qsa)
         return _HiSparsePDWorker(vllm_config, str(self.engine_id), kv_cache_config, is_qsa=qsa)

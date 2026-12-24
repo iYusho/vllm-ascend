@@ -266,15 +266,17 @@ def test_qsa_pd_registers_rank_local_side_cache_views(qsa_pd_groups):
             }
         )
     )
+    indexer_manager_view = indexer.reshape(2, 128, 1, 8)
     caches = {
         "source": source,
-        "indexer": indexer.reshape(2, 128, 1, 8),
+        "indexer": indexer_manager_view,
         "ring": ring.transpose(1, 2),
         "gdn": torch.empty(2, 8),
     }
     worker._prepare_destination_caches(caches, {0, 1, 2, 3})
     assert caches["source"] is source
-    assert caches["indexer"][0] is indexer
+    # HEAD keeps the manager view for hisparse_indexer while validating kv_cache binding.
+    assert caches["indexer"] is indexer_manager_view
     assert caches["ring"][0] is ring
     assert caches["gdn"] is recurrent
     del worker.vllm_config.compilation_config.static_forward_context["indexer"]
