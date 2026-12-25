@@ -121,10 +121,13 @@ def test_fused_c8_decode_fallback_on_a2(monkeypatch):
 
     monkeypatch.delenv(hisparse_c8._FUSED_A2_ENV, raising=False)
     monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    assert hisparse_c8._fused_c8_decode_enabled()
+    monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "0")
     assert not hisparse_c8._fused_c8_decode_enabled()
     monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "1")
     assert hisparse_c8._fused_c8_decode_enabled()
     monkeypatch.setattr(device_config, "get_ascend_device_type", lambda: AscendDeviceType.A3)
+    monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "0")
     assert hisparse_c8._fused_c8_decode_enabled()
 
 
@@ -428,3 +431,95 @@ def test_run_qsa_hisparse_c8_writes_opaque_rows_and_masks_decode(
     assert written_slots.tolist() == [11] and written_data is symbols
     assert attend.call_args.kwargs["allow_fused_gather"] is True
     torch.testing.assert_close(output, torch.zeros_like(output))
+
+
+def test_init_and_run_qsa_hisparse_512_aligns_arch22_resolver_and_mixed_batch_fused(monkeypatch):
+    from vllm_ascend.device.hardware import AscendDeviceType
+
+    monkeypatch.setattr(hisparse, "get_ascend_device_type", lambda: AscendDeviceType.A2)
+    # Default device_buffer_size (None) with MTP=3 aligns 2051 -> 2560 (hot=12800).
+    cfg_default = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=None)),
+        model_config=SimpleNamespace(enforce_eager=False),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_default) == 2560
+    # Unaligned or undersized explicit device_buffer_size keeps raw width 2051.
+    cfg_small = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=10255)),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_small) == 2051
+    cfg_aligned = SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=SimpleNamespace(device_buffer_size=10240)),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3, max_num_new_slots_for_drafting=0),
+    )
+    assert hisparse._qsa_hisparse_resolver_width(2051, cfg_aligned) == 2560
+
+    # Mixed batch (1 decode + 1 prefill) with padded resolver width 512 slices physical back to 7
+    # and still passes allow_fused_gather=True for INT8_C8.
+    fmt = QSAKVCacheFormat.INT8_C8
+    width = qsa_c8_row_width(fmt, 1, 256)
+    resident = torch.empty((2, 128, width // 2), dtype=torch.bfloat16)
+    cache = Mock(all_context_pages_resident=True)
+    cache.write_target.return_value = resident, torch.tensor([0, 1]), 2
+    cache.runtime = SimpleNamespace(host_cache=torch.empty((256, width // 2), dtype=torch.bfloat16))
+    physical_padded = torch.full((1, 512), -1, dtype=torch.int32)
+    physical_padded[0, :7] = torch.tensor([0, 1, 2, 3, 11, -1, -1], dtype=torch.int32)
+    resolve_name = "swap_in" if vllm_version_is("0.35.0") else "resolve_residency"
+    getattr(cache, resolve_name).return_value = physical_padded
+    logical_buf = torch.full((2, 512), -1, dtype=torch.int32)
+    group = Mock(logical_topk_indices=logical_buf)
+    group.physical_kv_cache.return_value = resident
+    group.stage_prefill_rows.return_value = (
+        torch.empty((1, 128, width // 2), dtype=torch.bfloat16),
+        torch.zeros((1, 1), dtype=torch.int32),
+        torch.zeros((1,), dtype=torch.int32),
+    )
+    layer = SimpleNamespace(
+        qsa_kv_format=fmt,
+        _hisparse_triton_decode_indices=False,
+        _hisparse_selection_width=7,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=256,
+        indexer=SimpleNamespace(token_topk=4),
+        fa_v=SimpleNamespace(scale=torch.ones((1, 256))),
+        c8_p_scale=torch.ones((1,)),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        num_decode_tokens=1,
+        num_decodes=1,
+        num_reqs=2,
+        hisparse_for_capture=False,
+        slot_mapping=torch.tensor([0, 1]),
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 1, 2], dtype=torch.int32),
+    )
+    indexer_meta = SimpleNamespace(
+        logical_positions=torch.tensor([5, 0], dtype=torch.int32),
+        seq_lens=torch.tensor([6, 1], dtype=torch.int32),
+    )
+    selected = torch.tensor([[0, 11, -1, -1], [0, -1, -1, -1]], dtype=torch.int32)
+    attend_decode = Mock(return_value=torch.tensor([5], dtype=torch.int32))
+    attend_prefill = Mock()
+    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", Mock(return_value=torch.zeros((2, width), dtype=torch.uint8)))
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", Mock())
+    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend_decode)
+    monkeypatch.setattr(hisparse, "attend_staged_qsa_c8", attend_prefill)
+    query = torch.zeros((2, 1, 256), dtype=torch.bfloat16)
+    output = torch.ones_like(query)
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+    # Resolver receives full 512-aligned width with trailing -1s intact.
+    logical_passed = getattr(cache, resolve_name).call_args.kwargs["logical_topk_indices"]
+    assert logical_passed.shape == (1, 512)
+    assert (logical_passed[:, 7:] == -1).all()
+    # Decode attention receives sliced 7-wide physical indices and allow_fused_gather=True even on mixed batch.
+    assert attend_decode.call_args.args[3].shape == (1, 7)
+    assert attend_decode.call_args.kwargs["allow_fused_gather"] is True
+    attend_prefill.assert_called_once()

@@ -148,6 +148,52 @@ def bind_qsa_hisparse_kv_caches(forward_context: dict[str, AttentionLayerBase], 
                 layer.bind_kv_cache(kv_cache)
 
 
+_ARCH22_RESOLVER_ALIGN = 512
+_ARCH22_MAX_HOT_SLOTS = 32766
+_ARCH22_UB_BUDGET_BYTES = 196608 - 16 * 1024
+
+
+def _arch22_resolver_scratch_fits(hot: int, max_union_rows: int) -> bool:
+    """Mirror resolver_arch22_scratch_bytes(hot, max_union_rows + 1) <= ub_budget."""
+    hash_size = max_union_rows + 1
+    keys_bytes = ((hash_size * 4 + 31) // 32) * 32
+    resident_cols = min(hash_size, 2048)
+    slots_bytes = hash_size * 2
+    resident_bytes = resident_cols * 4 if hot >= 3072 else 0
+    values_bytes = ((max(slots_bytes, resident_bytes) + 31) // 32) * 32
+    order_words = ((hot + 15) // 16) * 8 + 10 * 256
+    order_bytes = order_words * 4
+    total = keys_bytes + values_bytes + order_bytes + 2 * 256 * 4 + 512
+    return total <= _ARCH22_UB_BUDGET_BYTES
+
+
+def _qsa_hisparse_resolver_width(raw_width: int, config: VllmConfig) -> int:
+    """Pad arch22 resolver width to 512 so AscendC uses the vectorized/cooperative path."""
+    if raw_width <= 0 or raw_width % _ARCH22_RESOLVER_ALIGN == 0:
+        return raw_width
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        return raw_width
+    hisparse_cfg = getattr(getattr(config, "attention_config", None), "hisparse_config", None)
+    if hisparse_cfg is None:
+        return raw_width
+    aligned = ((raw_width + _ARCH22_RESOLVER_ALIGN - 1) // _ARCH22_RESOLVER_ALIGN) * _ARCH22_RESOLVER_ALIGN
+    spec_cfg = getattr(config, "speculative_config", None)
+    num_spec = int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0) if spec_cfg is not None else 0
+    extra_draft_slots = int(getattr(spec_cfg, "max_num_new_slots_for_drafting", 0) or 0) if spec_cfg is not None else 0
+    max_query_len = max(1, 1 + num_spec + extra_draft_slots)
+    max_union = max_query_len * aligned
+    configured_size = getattr(hisparse_cfg, "device_buffer_size", None)
+    hot = (max_query_len + 1) * aligned if configured_size is None else int(configured_size)
+    if (
+        hot < max_union
+        or hot > _ARCH22_MAX_HOT_SLOTS
+        or hot % _ARCH22_RESOLVER_ALIGN != 0
+        or not _arch22_resolver_scratch_fits(hot, max_union)
+    ):
+        return raw_width
+    return aligned
+
+
 def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> None:
     kv_format = getattr(layer, "qsa_kv_format", QSAKVCacheFormat.BF16)
     if kv_format is QSAKVCacheFormat.BF16:
@@ -162,10 +208,15 @@ def init_qsa_hisparse(layer: AscendQwen4ExpQSAAttention, config: VllmConfig) -> 
         cache_dtype = "bfloat16"
     rows = get_sparse_mla_index_group_max_rows(config)
     # The resolver also needs a slot for each token in the partial group.
-    scratch = layer.topk_indices_buffer.new_empty((rows, layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS))
+    # Pad trailing columns to a multiple of 512 with -1 on arch22 so the
+    # AscendC resolver dispatches its multi-core vectorized fast path.
+    selection_width = layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS
+    resolver_width = _qsa_hisparse_resolver_width(selection_width, config)
+    scratch = layer.topk_indices_buffer.new_full((rows, resolver_width), -1)
     layer.index_group, _ = SparseMLAIndexGroupBuilder(scratch, rows).register_layer(
         True, config, row_width=row_width, kv_cache_dtype=cache_dtype
     )
+    layer._hisparse_selection_width = selection_width
     layer.indexer.hisparse_enabled = True
     layer.hisparse_cache = layer.index_group.cache(0)
     if kv_format is QSAKVCacheFormat.BF16:
@@ -269,6 +320,8 @@ def run_qsa_hisparse(
     if num_decode_tokens:
         decode = slice(num_decode_tokens)
         logical = group.logical_topk_indices[decode]
+        selection_width = getattr(layer, "_hisparse_selection_width", layer.indexer.token_topk + GBSA_RESIDUAL_TOKENS)
+        logical_active = logical if logical.shape[1] == selection_width else logical[:, :selection_width]
         decode_indices = compact[decode]
         if c8:
             use_triton_indices = (
@@ -279,12 +332,14 @@ def run_qsa_hisparse(
                 == getattr(metadata, "num_input_tokens", num_tokens)
                 == getattr(metadata, "num_decodes", 1)
             )
-            if not use_triton_indices or not try_expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO):
-                logical.copy_(_expand_decode_indices(decode_indices))
+            if not use_triton_indices or not try_expand_qsa_decode_indices(
+                decode_indices, logical_active, GBSA_COMPRESS_RATIO
+            ):
+                logical_active.copy_(_expand_decode_indices(decode_indices))
         elif compact.device.type == "npu":
-            expand_qsa_decode_indices(decode_indices, logical, GBSA_COMPRESS_RATIO)
+            expand_qsa_decode_indices(decode_indices, logical_active, GBSA_COMPRESS_RATIO)
         else:
-            logical.copy_(_expand_decode_indices(decode_indices))
+            logical_active.copy_(_expand_decode_indices(decode_indices))
         group.set_logical_topk_ready(0)
         if vllm_version_is("0.35.0"):
             resolve_residency = cache.swap_in
@@ -299,6 +354,8 @@ def run_qsa_hisparse(
             block_size=metadata.block_size,
             num_valid_rows=metadata.query_start_loc[-1:],
         )
+        if physical.shape[1] > selection_width:
+            physical = physical[:, :selection_width]
         physical_cache = group.physical_kv_cache(0)
         decode_output = output[decode]
         if c8:
@@ -308,10 +365,7 @@ def run_qsa_hisparse(
                 physical_cache,
                 physical,
                 decode_output,
-                allow_fused_gather=(
-                    kv_format is QSAKVCacheFormat.INT8_C8
-                    and num_decode_tokens == num_tokens
-                ),
+                allow_fused_gather=(kv_format is QSAKVCacheFormat.INT8_C8),
             )
             decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
         else:

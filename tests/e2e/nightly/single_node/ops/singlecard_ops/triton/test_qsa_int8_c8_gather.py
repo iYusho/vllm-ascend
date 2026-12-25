@@ -169,13 +169,13 @@ def test_qsa_int8_c8_fused_attention_matches_fallback(monkeypatch: pytest.Monkey
     torch.manual_seed(7)
     query = (torch.randn((queries, 16, DIM), dtype=torch.float32) * 0.25).to(torch.bfloat16).npu()
 
-    monkeypatch.delenv(hisparse_c8._FUSED_A2_ENV, raising=False)
+    monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "0")
     output_ref = torch.empty_like(query)
     lengths_ref = hisparse_c8.attend_resolved_qsa_c8(
         layer, query, packed, physical, output_ref, allow_fused_gather=True
     )
 
-    monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "1")
+    monkeypatch.delenv(hisparse_c8._FUSED_A2_ENV, raising=False)
     output_fused = torch.empty_like(query)
     lengths_fused = hisparse_c8.attend_resolved_qsa_c8(
         layer, query, packed, physical, output_fused, allow_fused_gather=True
@@ -198,19 +198,19 @@ def test_qsa_int8_c8_fused_attention_matches_fallback(monkeypatch: pytest.Monkey
     torch.testing.assert_close(output_bf16, output_ref, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(get_ascend_device_type() is not AscendDeviceType.A2, reason="A2 chunk fallback check")
+@pytest.mark.skipif(get_ascend_device_type() is not AscendDeviceType.A2, reason="A2 chunk64 check")
 @torch.inference_mode()
-def test_qsa_int8_c8_a2_keeps_chunk32(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_qsa_int8_c8_a2_uses_chunk64(monkeypatch: pytest.MonkeyPatch) -> None:
     init_device_properties_triton()
     pages, page_stride, queries = 8, 136, 77
     physical = _make_physical(queries, pages, page_stride, 13579).npu()
     packed = _make_packed(pages, page_stride, 24680)
     layer = _make_layer()
     query = torch.zeros((queries, 16, DIM), dtype=torch.bfloat16, device="npu")
-    monkeypatch.setenv(hisparse_c8._FUSED_A2_ENV, "1")
+    monkeypatch.delenv(hisparse_c8._FUSED_A2_ENV, raising=False)
     assert hisparse_c8._fused_c8_decode_enabled()
-    assert not get_current_hardware_profile().supports(HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64)
-    assert hisparse_c8._resolved_qsa_c8_chunk_size(layer, packed, physical, page_stride, True) == 32
+    assert get_current_hardware_profile().supports(HardwareCapability.QSA_INT8_C8_DECODE_CHUNK64)
+    assert hisparse_c8._resolved_qsa_c8_chunk_size(layer, packed, physical, page_stride, True) == 64
 
     calls: list[int] = []
     original = hisparse_c8._attend_resolved_qsa_c8_chunk
@@ -222,7 +222,7 @@ def test_qsa_int8_c8_a2_keeps_chunk32(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hisparse_c8, "_attend_resolved_qsa_c8_chunk", counting_chunk)
     hisparse_c8.attend_resolved_qsa_c8(layer, query, packed, physical, torch.empty_like(query), allow_fused_gather=True)
     torch.npu.synchronize()
-    assert calls == [32, 32, 13]
+    assert calls == [64, 13]
 
 
 @torch.inference_mode()

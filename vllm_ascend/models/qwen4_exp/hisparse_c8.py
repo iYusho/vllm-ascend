@@ -23,10 +23,10 @@ _FUSED_A2_ENV = "VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2"
 
 
 def _fused_c8_decode_enabled() -> bool:
-    """Keep A2 on the Torch staging path until the fused Triton kernels are validated.
+    """Enable the fused INT8 C8 Triton decode kernels on A2/A3/A5.
 
-    A3/A5 retain the PR fast path. A2 can opt in explicitly with
-    ``VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2=1`` once the device tests pass.
+    A2 can still opt out with ``VLLM_ASCEND_QSA_C8_HISPARSE_FUSED_A2=0`` to
+    exercise the Torch staging fallback for debugging.
     """
     try:
         from vllm_ascend.device.device_config import get_ascend_device_type
@@ -36,7 +36,7 @@ def _fused_c8_decode_enabled() -> bool:
     except Exception:
         return True
     if device_type is AscendDeviceType.A2:
-        return os.environ.get(_FUSED_A2_ENV, "0") == "1"
+        return os.environ.get(_FUSED_A2_ENV, "1") != "0"
     return True
 
 
