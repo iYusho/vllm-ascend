@@ -111,10 +111,11 @@ def can_skip_qwen_cpu_length_sync(runner: Any) -> bool:
                 allowed_builders[AscendGDNRecoverSSMAttentionBackend] = (AscendGDNRecoverSSMMetadataBuilder,)
                 allowed_builders[AscendPLEBackend] = (AscendPLEMetadataBuilder,)
                 allowed_builders[PleShortConvAttentionBackend] += (AscendPLEMetadataBuilder,)
+            allowed_builders[AscendQSAHiSparseBackend] = (AscendQSAHiSparseMetadataBuilder,)
             draft_supported = (
-                any(backend is AscendQSABackend for backend, _ in draft_pairs)
+                any(backend in (AscendQSABackend, AscendQSAHiSparseBackend) for backend, _ in draft_pairs)
                 and runner.speculator.attn_architecture == "QSA"
-                and runner.speculator.attn_backend is AscendQSABackend
+                and runner.speculator.attn_backend in (AscendQSABackend, AscendQSAHiSparseBackend)
             )
         else:
             from vllm_ascend.attention import fa_v1

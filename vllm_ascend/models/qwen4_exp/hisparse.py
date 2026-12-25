@@ -37,7 +37,7 @@ from .c8_formats import QSAKVCacheFormat, qsa_c8_row_width
 from .gbsa import GBSA_COMPRESS_RATIO, GBSA_RESIDUAL_TOKENS, qsa_gbsa_attention
 from .hisparse_c8 import attend_resolved_qsa_c8, attend_staged_qsa_c8, pack_qsa_c8_rows
 from .lightning_indexer import QSAIndexerMetadataProtocol
-from .qsa import AscendQSABackend, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
+from .qsa import AscendQSABackend, AscendQSAMetadataBuilder, AscendQwen4ExpQSAAttention, _store_qsa_cache_rows
 
 
 @dataclass
@@ -71,6 +71,8 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             dtype=torch.int32,
             device=device,
         )
+
+    prepare_step_metadata = AscendQSAMetadataBuilder.prepare_step_metadata
 
     def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendQSAHiSparseMetadata:
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
@@ -335,7 +337,15 @@ def run_qsa_hisparse(
             if not use_triton_indices or not try_expand_qsa_decode_indices(
                 decode_indices, logical_active, GBSA_COMPRESS_RATIO
             ):
-                logical_active.copy_(_expand_decode_indices(decode_indices))
+                if (
+                    not use_triton_indices
+                    and compact.device.type == "npu"
+                    and num_decode_tokens <= 16
+                    and decode_indices.stride(1) == 1
+                ):
+                    expand_qsa_decode_indices(decode_indices, logical_active, GBSA_COMPRESS_RATIO)
+                else:
+                    logical_active.copy_(_expand_decode_indices(decode_indices))
         elif compact.device.type == "npu":
             expand_qsa_decode_indices(decode_indices, logical_active, GBSA_COMPRESS_RATIO)
         else:

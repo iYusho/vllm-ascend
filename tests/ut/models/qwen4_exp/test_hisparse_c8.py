@@ -523,3 +523,11 @@ def test_init_and_run_qsa_hisparse_512_aligns_arch22_resolver_and_mixed_batch_fu
     assert attend_decode.call_args.args[3].shape == (1, 7)
     assert attend_decode.call_args.kwargs["allow_fused_gather"] is True
     attend_prefill.assert_called_once()
+
+
+def test_hisparse_metadata_builder_exposes_prepare_step_metadata():
+    from vllm_ascend.models.qwen4_exp.qsa import AscendQSAMetadataBuilder
+
+    assert hisparse.AscendQSAHiSparseMetadataBuilder.prepare_step_metadata is (
+        AscendQSAMetadataBuilder.prepare_step_metadata
+    )
