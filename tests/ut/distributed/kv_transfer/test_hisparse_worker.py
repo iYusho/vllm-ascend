@@ -410,3 +410,68 @@ def test_async_restore_propagates_submission_failure():
     worker._restore_futures = deque([failed])
     with pytest.raises(RuntimeError, match="restore failed"):
         worker.take_transfer_updates()
+
+
+def test_hisparse_connector_protects_prefix_cached_gpu_blocks(monkeypatch):
+    from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+
+    from vllm_ascend.hisparse.connector import CoreHiSparseConnector, HiSparseConnector
+
+    blocks = [KVCacheBlock(block_id=i) for i in range(6)]
+    queue = FreeKVCacheBlockQueue(blocks)
+    # Allocate b0..b3: b0/b1 are cached Mamba/Indexer blocks, b2/b3 are unpinned resident pages.
+    allocated = queue.popleft_n(4)
+    for blk in allocated:
+        blk.ref_cnt = 1
+    allocated[0].block_hash = b"mamba-0"
+    allocated[1].block_hash = b"idx-0"
+    # Return cached blocks to tail (LRU) first, just like Mamba boundary state freed early.
+    allocated[0].ref_cnt = 0
+    allocated[1].ref_cnt = 0
+    queue.append_n([allocated[0], allocated[1]])
+
+    pool = NS(
+        enable_caching=True,
+        free_block_queue=queue,
+        _reuse_watchers={},
+        unpin_blocks=lambda blks, cb: None,
+        get_num_uncached_free_blocks=lambda limit: 0,
+    )
+    owners = {allocated[2].block_id: (("req-running", 0),)}
+    coordinator = NS(resident_managers=(object(),), gpu_pool=pool, _owners=owners)
+    connector = HiSparseConnector.__new__(HiSparseConnector)
+    connector.connector_scheduler = NS(coordinator=coordinator)
+    monkeypatch.setattr(CoreHiSparseConnector, "bind_kv_cache_manager", lambda self, mgr: None)
+
+    connector.bind_kv_cache_manager(object())
+    assert getattr(pool, "_hisparse_prefix_cache_protected", False) is True
+
+    # Unpinning running requests' resident blocks inserts them before cached blocks.
+    evicted = []
+    pool.unpin_blocks([allocated[2], allocated[3]], lambda blk: evicted.append(blk.block_id))
+    assert allocated[2].ref_cnt == 0 and allocated[3].ref_cnt == 0
+    assert allocated[2].block_id in pool._reuse_watchers
+    assert allocated[3].block_id in pool._reuse_watchers
+
+    # get_num_uncached_free_blocks stops at active running owners (b2) and cached blocks.
+    assert pool.get_num_uncached_free_blocks(10) == 2  # only untouched b4, b5
+
+    # Popping 4 blocks takes b4, b5 (unused), then b2, b3 (unpinned resident) — keeping b0, b1 cached!
+    popped = queue.popleft_n(4)
+    assert [b.block_id for b in popped] == [4, 5, 2, 3]
+    remaining = queue.get_all_free_blocks()
+    assert [b.block_id for b in remaining] == [0, 1]
+    assert queue._cached_head is allocated[0]
+
+    # When prefix caching is disabled, gpu_pool is left untouched.
+    pool_no_pc = NS(
+        enable_caching=False,
+        free_block_queue=FreeKVCacheBlockQueue([]),
+        _reuse_watchers={},
+        unpin_blocks=lambda blks, cb: None,
+    )
+    coord_no_pc = NS(resident_managers=(object(),), gpu_pool=pool_no_pc)
+    connector2 = HiSparseConnector.__new__(HiSparseConnector)
+    connector2.connector_scheduler = NS(coordinator=coord_no_pc)
+    connector2.bind_kv_cache_manager(object())
+    assert getattr(pool_no_pc, "_hisparse_prefix_cache_protected", False) is False
