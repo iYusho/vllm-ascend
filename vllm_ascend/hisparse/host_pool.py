@@ -13,6 +13,8 @@ from __future__ import annotations
 import ctypes
 import math
 import mmap
+import os
+import socket
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -21,6 +23,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.logger import logger
 from vllm.triton_utils import triton
 
 if TYPE_CHECKING:
@@ -31,6 +34,7 @@ share_host_pool_for_planning: ContextVar[bool] = ContextVar("share_host_pool_for
 _ACL_HOST_REGISTER_MAPPED = 0
 _ACL_HAC_AIV = 3
 _LEGACY_MEMFABRIC_POOL = Lock()
+_DEDUP_KV_HEAD_HOST_ENV = "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST"
 
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
@@ -59,6 +63,112 @@ def validate_hisparse_pd_order(vllm_config) -> None:
                 raise ValueError("Ascend HiSparseConnector must precede MooncakeConnectorV2 in MultiConnector")
 
 
+class _KVHeadReplicaGroup:
+    """Partition a TP group into contiguous KV-head replica subgroups over its CPU group."""
+
+    def __init__(self, tp_group, replica_size: int) -> None:
+        if replica_size <= 1 or tp_group.world_size % replica_size != 0:
+            raise ValueError(
+                f"Invalid KV-head replica_size={replica_size} for tp_size={tp_group.world_size}"
+            )
+        self._tp_group = tp_group
+        self.world_size = replica_size
+        self.num_groups = tp_group.world_size // replica_size
+        self.group_index = tp_group.rank_in_group // replica_size
+        self.rank_in_group = tp_group.rank_in_group % replica_size
+        self._leader_tp_rank = self.group_index * replica_size
+
+    def allocate_port(self) -> int:
+        """Allocate distinct TCP ports on TP rank 0 so sibling MemFabric groups never collide."""
+        ports: list[int] | None = None
+        if self._tp_group.rank_in_group == 0:
+            sockets: list[socket.socket] = []
+            try:
+                ports = []
+                for _ in range(self.num_groups):
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    sock.bind(("127.0.0.1", 0))
+                    ports.append(int(sock.getsockname()[1]))
+                    sockets.append(sock)
+            finally:
+                for sock in sockets:
+                    sock.close()
+        ports = self._tp_group.broadcast_object(ports, src=0)
+        if not ports or len(ports) != self.num_groups:
+            raise RuntimeError("Failed to allocate distinct MemFabric ports for KV-head replica groups")
+        return ports[self.group_index]
+
+    def broadcast_object(self, obj, src: int = 0):
+        gathered = [None] * self._tp_group.world_size
+        torch.distributed.all_gather_object(gathered, obj, group=self._tp_group.cpu_group)
+        return gathered[self._leader_tp_rank + src]
+
+    def cpu_all_reduce_(self, tensor: torch.Tensor) -> None:
+        self._tp_group.cpu_all_reduce_(tensor)
+
+    def barrier(self) -> None:
+        self._tp_group.barrier()
+
+
+def _kv_head_replica_size(vllm_config, kv_cache_config) -> int:
+    """Return TP replica count sharing identical GQA KV heads, or 1 if dedup is inapplicable."""
+    if os.environ.get(_DEDUP_KV_HEAD_HOST_ENV, "1") == "0":
+        return 1
+    if vllm_config is None or kv_cache_config is None:
+        return 1
+    if getattr(kv_cache_config, "hisparse_shared_host_pool", False):
+        return 1
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if not _uses_memfabric(transfer) or uses_memfabric_pd(transfer):
+        return 1
+    parallel = getattr(vllm_config, "parallel_config", None)
+    if parallel is None:
+        return 1
+    tp_size = int(getattr(parallel, "tensor_parallel_size", 1) or 1)
+    pcp_size = int(getattr(parallel, "prefill_context_parallel_size", 1) or 1)
+    dcp_size = int(getattr(parallel, "decode_context_parallel_size", 1) or 1)
+    if tp_size <= 1 or pcp_size != 1 or dcp_size != 1:
+        return 1
+    model_config = getattr(vllm_config, "model_config", None)
+    get_total_kv = getattr(model_config, "get_total_num_kv_heads", None)
+    if not callable(get_total_kv):
+        return 1
+    total_num_kv_heads = int(get_total_kv())
+    if total_num_kv_heads <= 0 or tp_size <= total_num_kv_heads or tp_size % total_num_kv_heads != 0:
+        return 1
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    if not groups:
+        return 1
+
+    from vllm.v1.kv_cache_interface import AttentionSpec, MLAAttentionSpec
+
+    host_groups = [g for g in groups if getattr(g, "host_resident", False)]
+    if not host_groups:
+        host_groups = [
+            g for g in groups if getattr(getattr(g, "manager_cls", None), "__name__", "") == "HiSparseSourceManager"
+        ]
+    if not host_groups:
+        return 1
+    saw_spec = False
+    for group in host_groups:
+        specs_map = getattr(group, "kv_cache_specs", None)
+        if specs_map is not None:
+            specs = tuple(specs_map.values())
+        else:
+            spec = getattr(group, "kv_cache_spec", None)
+            inner = getattr(spec, "kv_cache_specs", None)
+            specs = tuple(inner.values()) if inner is not None else ((spec,) if spec is not None else ())
+        for layer_spec in specs:
+            saw_spec = True
+            if isinstance(layer_spec, MLAAttentionSpec) or not isinstance(layer_spec, AttentionSpec):
+                return 1
+            if int(getattr(layer_spec, "num_kv_heads", 0)) != 1:
+                return 1
+    if not saw_spec:
+        return 1
+    return tp_size // total_num_kv_heads
+
+
 class MemFabricSharedHostRegion:
     """One Offload SHARED contribution, exposed through Core's region contract."""
 
@@ -73,16 +183,22 @@ class MemFabricSharedHostRegion:
         rank = group.rank_in_group if group is not None else 0
         leader = rank == 0
         pool_size = triton.cdiv(self._size, 1024**3) * 1024**3
+        preallocated_port = group.allocate_port() if isinstance(group, _KVHeadReplicaGroup) else None
         port = error = None
         if leader:
             try:
                 # Offload commits the physical pool in initialize(), before empty().
                 check_hisparse_host_memory(pool_size)
-                port = get_open_port()
+                port = preallocated_port if preallocated_port is not None else get_open_port()
             except Exception as exc:
                 error = str(exc)
         if group is not None:
             port, error = group.broadcast_object((port, error), src=0)
+            if isinstance(group, _KVHeadReplicaGroup):
+                prep_failures = torch.tensor([error is not None], dtype=torch.int32)
+                group.cpu_all_reduce_(prep_failures)
+                if bool(prep_failures.item()) and error is None:
+                    error = "failed on another KV-head replica group"
         if error is not None:
             raise RuntimeError(f"MemFabric shared Host allocation failed: {error}")
         config = offload.OffloadConfig()
@@ -332,15 +448,17 @@ def plan_shared_host_pool(transfer: KVTransferConfig | None) -> Iterator[None]:
 
 
 class AscendHiSparseOffloadManager:
-    def __init__(self, size: int, *, shared: bool) -> None:
+    def __init__(self, size: int, *, shared: bool, group=None) -> None:
         from vllm.distributed import get_tp_group
 
         if size <= 0:
             raise ValueError("HiSparse Source must be nonempty")
-        group = get_tp_group() if shared else None
+        if group is None and shared:
+            group = get_tp_group()
         region = MemFabricSharedHostRegion([size], group=group)
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
+        self.num_host_writers = group.num_groups if isinstance(group, _KVHeadReplicaGroup) else 1
         self.source = region.base_tensor[:size]
         self.source._hisparse_registration = region.base_tensor._hisparse_registration
         self.source._hisparse_registration.offload_manager = self
@@ -389,13 +507,35 @@ def install() -> None:
     @wraps(original)
     def allocate(pool, size):
         shared = pool.kv_cache_config.hisparse_shared_host_pool
+        replica_size = _kv_head_replica_size(pool.vllm_config, pool.kv_cache_config)
         if (
             pool.backing is not None
             or not isinstance(get_hisparse_backend(), AscendHiSparseBackend)
-            or not (shared or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
+            or not (shared or replica_size > 1 or uses_memfabric_pd(pool.vllm_config.kv_transfer_config))
         ):
             return original(pool, size)
-        manager = AscendHiSparseOffloadManager(size, shared=shared)
+        if shared:
+            manager = AscendHiSparseOffloadManager(size, shared=True)
+        elif replica_size > 1:
+            from vllm.distributed import get_tp_group
+
+            tp_group = get_tp_group()
+            replica_group = _KVHeadReplicaGroup(tp_group, replica_size)
+            pool_gib = triton.cdiv(size, 1024**3)
+            if tp_group.rank_in_group == 0:
+                logger.info(
+                    "HiSparse GQA KV-head Host DRAM dedup enabled: %d replica groups x %d TP ranks "
+                    "(%dx reduction), pinning %d GiB/group (%d GiB total instead of %d GiB).",
+                    replica_group.num_groups,
+                    replica_size,
+                    replica_size,
+                    pool_gib,
+                    pool_gib * replica_group.num_groups,
+                    pool_gib * tp_group.world_size,
+                )
+            manager = AscendHiSparseOffloadManager(size, shared=True, group=replica_group)
+        else:
+            manager = AscendHiSparseOffloadManager(size, shared=False)
         registration = manager.source._hisparse_registration
         registered = registration.tensor.view(torch.int8)
         registered._hisparse_registration = registration
