@@ -187,6 +187,25 @@ def _build_sparse_prefill_staging_plan(
     return sub_plan, sub_table
 
 
+def _uniform_decode_query_len(
+    query_start_loc_cpu: torch.Tensor | None,
+    num_decodes: int,
+    num_decode_tokens: int,
+) -> int:
+    """Return the shared decode query length when all decode requests have uniform q_len >= 2."""
+    if num_decodes < 2 or num_decode_tokens <= num_decodes or num_decode_tokens % num_decodes != 0:
+        return 1
+    q_len = num_decode_tokens // num_decodes
+    if query_start_loc_cpu is None or query_start_loc_cpu.numel() < num_decodes + 1:
+        return 1
+    starts = query_start_loc_cpu[: num_decodes + 1].tolist()
+    if starts[0] != 0 or starts[-1] != num_decode_tokens:
+        return 1
+    if all(end - start == q_len for start, end in zip(starts, starts[1:])):
+        return q_len
+    return 1
+
+
 @dataclass
 class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     num_reqs: int
@@ -198,6 +217,7 @@ class AscendQSAHiSparseMetadata(Qwen4ExpQSAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None
     hisparse_for_capture: bool = False
     prefill_req_chunks: tuple[tuple[int, int, int, int], ...] = ()
+    uniform_decode_q_len: int = 1
 
 
 class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
@@ -260,6 +280,11 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
                 num_decode_tokens,
                 block_size,
             )
+        uniform_decode_q_len = _uniform_decode_query_len(
+            getattr(common, "query_start_loc_cpu", None),
+            num_decodes,
+            num_decode_tokens,
+        )
         return AscendQSAHiSparseMetadata(
             **vars(metadata),
             num_reqs=common.num_reqs,
@@ -270,6 +295,7 @@ class AscendQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
             query_start_loc=common.query_start_loc,
             prefill=prefill,
             prefill_req_chunks=prefill_req_chunks,
+            uniform_decode_q_len=uniform_decode_q_len,
         )
 
 
@@ -527,6 +553,12 @@ def run_qsa_hisparse(
         physical_cache = group.physical_kv_cache(0)
         decode_output = output[decode]
         if c8:
+            shared_q_len = 1 if getattr(layer.indexer, "skip_topk", False) else getattr(metadata, "uniform_decode_q_len", 1)
+            decode_positions = (
+                indexer_metadata.logical_positions[decode]
+                if indexer_metadata is not None and getattr(indexer_metadata, "logical_positions", None) is not None
+                else None
+            )
             lengths = attend_resolved_qsa_c8(
                 layer,
                 query[decode],
@@ -534,6 +566,9 @@ def run_qsa_hisparse(
                 physical,
                 decode_output,
                 allow_fused_gather=(kv_format is QSAKVCacheFormat.INT8_C8),
+                compact=decode_indices,
+                logical_positions=decode_positions,
+                uniform_decode_q_len=shared_q_len,
             )
             decode_output.masked_fill_(lengths[:, None, None] == 0, 0)
         else:

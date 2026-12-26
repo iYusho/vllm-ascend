@@ -752,3 +752,79 @@ def test_sparse_pruned_chunked_prefill_staging_bounds_blocks_and_preserves_kv(mo
     )
     group_dense.stage_prefill_rows.assert_called_once()
     assert len(c8_calls) == 1
+
+
+def test_uniform_decode_query_len_and_shared_dispatch(monkeypatch):
+    # Uniform q_len >= 2 with >= 2 decode requests (including mixed decode+prefill).
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 4, 8, 12]), 3, 12) == 4
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 2, 4, 6, 100]), 3, 6) == 2
+    # Single decode request, q_len=1, non-uniform decode lengths, or missing starts return 1.
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 4]), 1, 4) == 1
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 1, 2]), 2, 2) == 1
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 1, 5, 9]), 3, 9) == 1
+    assert hisparse._uniform_decode_query_len(torch.tensor([0, 4, 5, 9]), 3, 9) == 1
+    assert hisparse._uniform_decode_query_len(None, 4, 16) == 1
+
+    # run_qsa_hisparse forwards compact, logical_positions, and uniform_decode_q_len (except under skip_topk).
+    fmt = QSAKVCacheFormat.INT8_C8
+    width = qsa_c8_row_width(fmt, 1, 256)
+    resident = torch.empty((2, 128, width // 2), dtype=torch.bfloat16)
+    cache = Mock(all_context_pages_resident=True)
+    cache.write_target.return_value = resident, torch.arange(8), 8
+    cache.runtime = SimpleNamespace(host_cache=torch.empty((256, width // 2), dtype=torch.bfloat16))
+    resolve_name = "swap_in" if vllm_version_is("0.35.0") else "resolve_residency"
+    getattr(cache, resolve_name).return_value = torch.zeros((8, 7), dtype=torch.int32)
+    group = Mock(logical_topk_indices=torch.full((8, 7), -1, dtype=torch.int32))
+    group.physical_kv_cache.return_value = resident
+    layer = SimpleNamespace(
+        qsa_kv_format=fmt,
+        _hisparse_triton_decode_indices=False,
+        _hisparse_selection_width=7,
+        index_group=group,
+        hisparse_cache=cache,
+        num_kv_heads=1,
+        head_dim=256,
+        indexer=SimpleNamespace(token_topk=4, skip_topk=False),
+        fa_v=SimpleNamespace(scale=torch.ones((1, 256))),
+        c8_p_scale=torch.ones((1,)),
+    )
+    metadata = SimpleNamespace(
+        num_actual_tokens=8,
+        num_input_tokens=8,
+        num_decode_tokens=8,
+        num_decodes=2,
+        num_reqs=2,
+        uniform_decode_q_len=4,
+        hisparse_for_capture=False,
+        slot_mapping=torch.arange(8),
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32),
+    )
+    indexer_meta = SimpleNamespace(
+        logical_positions=torch.tensor([10, 11, 12, 13, 20, 21, 22, 23], dtype=torch.int32),
+        seq_lens=torch.tensor([14, 24], dtype=torch.int32),
+    )
+    selected = torch.zeros((8, 4), dtype=torch.int32)
+    attend_decode = Mock(return_value=torch.ones((8,), dtype=torch.int32))
+    monkeypatch.setattr(hisparse, "pack_qsa_c8_rows", Mock(return_value=torch.zeros((8, width), dtype=torch.uint8)))
+    monkeypatch.setattr(hisparse, "_store_qsa_cache_rows", Mock())
+    monkeypatch.setattr(hisparse, "attend_resolved_qsa_c8", attend_decode)
+    query = torch.zeros((8, 1, 256), dtype=torch.bfloat16)
+    output = torch.ones_like(query)
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+    kwargs = attend_decode.call_args.kwargs
+    assert kwargs["uniform_decode_q_len"] == 4
+    assert kwargs["compact"].shape == (8, 4)
+    assert kwargs["logical_positions"].tolist() == [10, 11, 12, 13, 20, 21, 22, 23]
+
+    # skip_topk must force uniform_decode_q_len=1.
+    layer.indexer.skip_topk = True
+    hisparse.run_qsa_hisparse(layer, metadata, indexer_meta, selected, query, query, query, output)
+    assert attend_decode.call_args.kwargs["uniform_decode_q_len"] == 1
+
+    # Opt-out env var disables shared decode.
+    monkeypatch.setenv(hisparse_c8._SHARED_DECODE_ENV, "0")
+    assert hisparse_c8._shared_c8_decode_enabled() is False
+    monkeypatch.setenv(hisparse_c8._SHARED_DECODE_ENV, "1")
+    assert hisparse_c8._shared_c8_decode_enabled() is True
