@@ -2074,6 +2074,44 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
     # explicitly per draft builder via configure_draft_decode_metadata_update.
     supports_draft_decode_metadata_update = False
     _draft_row_indices: torch.Tensor | None = None
+    # Last (inputs, result) of build()'s decode/prefill split, shared across
+    # all QSA indexer cache groups within a step (ported from vllm#74290).
+    _split_memo: tuple[Any, tuple[int, int, int, int, int]] | None = None
+
+    @classmethod
+    def _compute_decode_prefill_split(
+        cls, common: CommonAttentionMetadata, threshold: int
+    ) -> tuple[int, int, int, int, int]:
+        qsl_cpu = common.query_start_loc_cpu
+        rows = common.num_actual_tokens
+        memo_key = None
+        if qsl_cpu.device.type == "cpu" and qsl_cpu.dim() == 1:
+            memo_key = (
+                common.num_reqs,
+                rows,
+                common.max_query_len,
+                threshold,
+                qsl_cpu.dtype,
+                tuple(qsl_cpu.tolist()),
+            )
+        memo = cls._split_memo
+        if memo_key is not None and memo is not None and memo[0] == memo_key:
+            return memo[1]
+
+        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
+            common, decode_threshold=threshold, require_uniform=True
+        )
+        decode_query_len = 0
+        if num_decodes:
+            decode_lens = qsl_cpu[: num_decodes + 1].diff()
+            active_lens = decode_lens[decode_lens > 0]
+            if active_lens.numel():
+                decode_query_len = int(active_lens[0])
+                assert torch.all(active_lens == decode_query_len)
+        result = (num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens, decode_query_len)
+        if memo_key is not None:
+            cls._split_memo = (memo_key, result)
+        return result
 
     def configure_draft_decode_metadata_update(self, enabled: bool) -> None:
         if enabled and self._draft_row_indices is None:
@@ -2099,18 +2137,15 @@ class AscendQSAStateMetadataBuilder(QSAIndexerMetadataBuilder):
 
         threshold = self.reorder_batch_threshold
         assert threshold is not None
-        num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = split_decodes_and_prefills(
-            common, decode_threshold=threshold, require_uniform=True
-        )
+        (
+            num_decodes,
+            num_prefills,
+            num_decode_tokens,
+            num_prefill_tokens,
+            decode_query_len,
+        ) = self._compute_decode_prefill_split(common, threshold)
         assert num_decodes + num_prefills == common.num_reqs
         assert num_decode_tokens + num_prefill_tokens == common.num_actual_tokens
-        decode_query_len = 0
-        if num_decodes:
-            decode_lens = common.query_start_loc_cpu[: num_decodes + 1].diff()
-            active_lens = decode_lens[decode_lens > 0]
-            if active_lens.numel():
-                decode_query_len = int(active_lens[0])
-                assert torch.all(active_lens == decode_query_len)
 
         rows = common.num_actual_tokens
         ring_size = self.kv_cache_spec.block_size if self.is_circular_buffer else 0
