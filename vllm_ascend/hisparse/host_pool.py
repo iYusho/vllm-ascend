@@ -39,6 +39,12 @@ _DEDUP_KV_HEAD_HOST_ENV = "VLLM_ASCEND_HISPARSE_DEDUP_KV_HEAD_HOST"
 
 # shortcut: TransferEngine has process-lifetime MRs; retain shared owners until worker exit.
 _shared_owners: list[torch.Tensor] = []
+_active_dedup_host_state: tuple[bool, bool] = (False, True)
+
+
+def get_hisparse_host_pool_dedup_state() -> tuple[bool, bool]:
+    """Return (dedup_active, is_host_writer) for the active process-local HiSparse Host pool."""
+    return _active_dedup_host_state
 
 
 def validate_hisparse_pd_order(vllm_config) -> None:
@@ -459,6 +465,8 @@ class AscendHiSparseOffloadManager:
         self.shared_region = region if group is not None else None
         self.is_host_writer = group is None or group.rank_in_group == 0
         self.num_host_writers = group.num_groups if isinstance(group, _KVHeadReplicaGroup) else 1
+        global _active_dedup_host_state
+        _active_dedup_host_state = (isinstance(group, _KVHeadReplicaGroup), self.is_host_writer)
         self.source = region.base_tensor[:size]
         self.source._hisparse_registration = region.base_tensor._hisparse_registration
         self.source._hisparse_registration.offload_manager = self
